@@ -13,7 +13,12 @@ export type GraphErrorCode =
   | 'duplicate-wire'
   | 'multi-source'
   | 'cycle'
-  | 'floating-input';
+  | 'floating-input'
+  | 'module-recursion'
+  | 'module-unresolved'
+  | 'dangling-port'
+  | 'bad-bind'
+  | 'duplicate-instance-name';
 
 export interface GraphIssue {
   code: GraphErrorCode;

@@ -6,7 +6,7 @@ import { evaluateFull } from '../src/engine/evaluate';
 function boot() {
   const graph = demoGraph();
   const full = evaluateFull(graph);
-  return initialState(graph, full.values, full.run);
+  return initialState(graph, [], full.values, full.run);
 }
 
 describe('实验台 reducer', () => {
@@ -25,19 +25,19 @@ describe('实验台 reducer', () => {
     state = benchReducer(state, { type: 'undo' });
     expect(state.run.mode).toBe('restore');
     expect(state.values['probe-p'].display).toBe(1);
-    expect(state.graph.wires.some((wire) => wire.id === 'w-5')).toBe(true);
+    expect(state.flat.graph.wires.some((wire) => wire.id === 'w-5')).toBe(true);
     state = benchReducer(state, { type: 'redo' });
     expect(state.values['probe-p'].display).toBe('X');
   });
 
   it('拖动只改布局，不重算也不改接线', () => {
     let state = boot();
-    const wiresBefore = state.graph.wires.length;
+    const wiresBefore = state.flat.graph.wires.length;
     state = benchReducer(state, { type: 'move-device', deviceId: 'gate-final', x: 600, y: 420 });
-    expect(state.graph.wires.length).toBe(wiresBefore);
+    expect(state.flat.graph.wires.length).toBe(wiresBefore);
     expect(state.run.mode).toBe('none');
     expect(state.values['probe-p'].display).toBe(1);
-    const moved = state.graph.devices.find((device) => device.id === 'gate-final');
+    const moved = state.flat.graph.devices.find((device) => device.id === 'gate-final');
     expect(moved?.x).toBe(600);
     expect(moved?.y).toBe(420);
   });
@@ -55,7 +55,7 @@ describe('实验台 reducer', () => {
       from: { deviceId: 'and-l', portId: 'a' },
       to: { deviceId: 'gate-final', portId: 'b' },
     });
-    expect(state.graph.wires).toHaveLength(demoGraph().wires.length);
+    expect(state.flat.graph.wires).toHaveLength(demoGraph().wires.length);
     expect(state.error?.code).toBe('direction');
     expect(state.error?.portRefs.length).toBeGreaterThan(0);
   });
@@ -63,8 +63,8 @@ describe('实验台 reducer', () => {
   it('删除器件清除接线并让下游输入悬空', () => {
     let state = boot();
     state = benchReducer(state, { type: 'delete-device', deviceId: 'not-r' });
-    expect(state.graph.devices.some((device) => device.id === 'not-r')).toBe(false);
-    expect(state.graph.wires.some((wire) => wire.to.deviceId === 'not-r' || wire.from.deviceId === 'not-r')).toBe(false);
+    expect(state.flat.graph.devices.some((device) => device.id === 'not-r')).toBe(false);
+    expect(state.flat.graph.wires.some((wire) => wire.to.deviceId === 'not-r' || wire.from.deviceId === 'not-r')).toBe(false);
     expect(state.values['gate-final'].inputs[1].floating).toBe(true);
     expect(state.values['probe-p'].display).toBe('X');
   });
@@ -73,7 +73,7 @@ describe('实验台 reducer', () => {
     let state = benchReducer(boot(), { type: 'set-mode', mode: 'full' });
     state = benchReducer(state, { type: 'toggle-switch', deviceId: 'sw-l' });
     expect(state.run.mode).toBe('full');
-    expect(state.run.visited).toHaveLength(state.graph.devices.length);
+    expect(state.run.visited).toHaveLength(state.flat.graph.devices.length);
     expect(state.run.untouched).toHaveLength(0);
   });
 

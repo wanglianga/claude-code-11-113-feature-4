@@ -1,9 +1,12 @@
 import { demoGraph } from '../model/document';
-import type { DeviceGraph, PortRef } from '../model/types';
-import { benchReducer, initialState, type BenchState } from '../state/bench';
+import type { DeviceGraph, HierGraph, ModuleDefinition, ModuleInstance, PortRef } from '../model/types';
+import { benchReducer, initialState, isOutdated, type BenchState } from '../state/bench';
 import { evaluateFull, explainUnknown } from './evaluate';
 import { addWire, removeWire, validateGraph } from './graph';
 import { sanitizeGraph } from './sanitize';
+import { flattenCircuit } from './flatten';
+import { commitModuleDefinition, migrateInstance } from './moduleOps';
+import { halfAdderModule } from '../model/moduleSamples';
 
 export interface Assertion {
   label: string;
@@ -35,13 +38,151 @@ export interface VerificationReport {
   steps: VerifyStep[];
   guards: VerifyStep;
   sanitize: SanitizeCheck;
+  modules: VerifyStep;
   allPassed: boolean;
+}
+
+function assert(label: string, pass: boolean, detail: string): Assertion {
+  return { label, pass, detail };
+}
+
+/** 模块库自检：双实例独立、版本钉住/迁移、删口保悬空、撤销回正、递归拒绝。 */
+export function runModuleVerification(): VerifyStep {
+  const step: VerifyStep = {
+    id: 'modules',
+    title: '子电路模块库',
+    detail: '同一半加器放两份实例接不同开关，核对输出与内部探针独立；再走版本更新、迁移与悬空保留。',
+    mode: 'module',
+    visited: [],
+    untouched: [],
+    probe: '',
+    notes: [],
+    assertions: [],
+  };
+  const v1 = halfAdderModule();
+  const inst = (id: string): ModuleInstance => ({
+    id, kind: 'module', name: id, x: 300, y: 100,
+    moduleId: v1.id, moduleVersion: 1, switchValues: {},
+  });
+  const hier: HierGraph = {
+    devices: [
+      { id: 'a1', kind: 'switch', name: 'A1', x: 0, y: 0, value: 1 },
+      { id: 'b1', kind: 'switch', name: 'B1', x: 0, y: 60, value: 0 },
+      { id: 'a2', kind: 'switch', name: 'A2', x: 0, y: 200, value: 1 },
+      { id: 'b2', kind: 'switch', name: 'B2', x: 0, y: 260, value: 1 },
+      inst('ha1'), inst('ha2'),
+      { id: 'p1', kind: 'probe', name: '外探针1', x: 720, y: 120, value: 0 },
+      { id: 'p2', kind: 'probe', name: '外探针2', x: 720, y: 320, value: 0 },
+    ],
+    wires: [
+      { id: 't1', from: { deviceId: 'a1', portId: 'q' }, to: { deviceId: 'ha1', portId: 'p0' } },
+      { id: 't2', from: { deviceId: 'b1', portId: 'q' }, to: { deviceId: 'ha1', portId: 'p1' } },
+      { id: 't3', from: { deviceId: 'a2', portId: 'q' }, to: { deviceId: 'ha2', portId: 'p0' } },
+      { id: 't4', from: { deviceId: 'b2', portId: 'q' }, to: { deviceId: 'ha2', portId: 'p1' } },
+      { id: 't5', from: { deviceId: 'ha1', portId: 'p2' }, to: { deviceId: 'p1', portId: 'a' } },
+      { id: 't6', from: { deviceId: 'ha2', portId: 'p2' }, to: { deviceId: 'p2', portId: 'a' } },
+    ],
+  };
+
+  const flat0 = flattenCircuit(hier, [v1]);
+  const full0 = evaluateFull(flat0.graph, {}, '模块自检初始化');
+  let state: BenchState = { ...initialState(hier, [v1], full0.values, full0.run), projectName: '模块自检' };
+
+  step.assertions.push(assert('两份实例内部器件 id 互不共享',
+    flat0.graph.devices.some((d) => d.id === 'ha1/probe-sum') && flat0.graph.devices.some((d) => d.id === 'ha2/probe-sum'),
+    'ha1/probe-sum 与 ha2/probe-sum 同时存在'));
+  step.assertions.push(assert('实例一 1+0：和=1、进位=0',
+    state.values['ha1/probe-sum'].display === 1 && state.values['ha1/probe-carry'].display === 0,
+    `sum=${state.values['ha1/probe-sum'].display}, carry=${state.values['ha1/probe-carry'].display}`));
+  step.assertions.push(assert('实例二 1+1：和=0、进位=1',
+    state.values['ha2/probe-sum'].display === 0 && state.values['ha2/probe-carry'].display === 1,
+    `sum=${state.values['ha2/probe-sum'].display}, carry=${state.values['ha2/probe-carry'].display}`));
+  step.assertions.push(assert('两份外探针读数各自独立',
+    state.values['p1'].display === 1 && state.values['p2'].display === 0,
+    `p1=${state.values['p1'].display}, p2=${state.values['p2'].display}`));
+
+  // 内部开关私有状态：通用反相模块，两实例各一份 switchValues。
+  const innerMod: ModuleDefinition = {
+    id: 'm-inv', name: '内开关反相', version: 1, createdAt: 0,
+    body: {
+      devices: [
+        { id: 's', kind: 'switch', name: '内开关', x: 0, y: 0, value: 0 },
+        { id: 'n', kind: 'not', name: '非门', x: 120, y: 0, value: 0 },
+      ],
+      wires: [{ id: 'w', from: { deviceId: 's', portId: 'q' }, to: { deviceId: 'n', portId: 'a' } }],
+    },
+    ports: [{ index: 0, label: 'Q', direction: 'out', bind: { deviceId: 'n', portId: 'q' } }],
+  };
+  const invHier: HierGraph = {
+    devices: [
+      { id: 'k1', kind: 'module', name: 'k1', x: 0, y: 0, moduleId: 'm-inv', moduleVersion: 1, switchValues: {} },
+      { id: 'k2', kind: 'module', name: 'k2', x: 0, y: 0, moduleId: 'm-inv', moduleVersion: 1, switchValues: {} },
+    ],
+    wires: [],
+  };
+  const invFlat = flattenCircuit(invHier, [innerMod]);
+  const invRun = evaluateFull(invFlat.graph, {}, '内部开关自检初始化');
+  let invState: BenchState = { ...initialState(invHier, [innerMod], invRun.values, invRun.run) };
+  invState = benchReducer(invState, { type: 'toggle-internal-switch', instanceId: 'k1', localId: 's' });
+  step.assertions.push(assert('下钻拨内部开关只改该实例状态',
+    (invState.hier.devices.find((d) => d.id === 'k1') as ModuleInstance).switchValues.s === 1
+    && invState.values['k1/n'].output === 0 && invState.values['k2/n'].output === 1,
+    `k1/n=${invState.values['k1/n'].output}, k2/n=${invState.values['k2/n'].output}`));
+
+  // 提交 v2（仅改名，index 不变）→ outdated 派生、仍钉 v1、迁移不掉线。
+  const renamedPorts = v1.ports.map((p) => (p.index === 0 ? { ...p, label: '输入甲' } : p));
+  const renamed = commitModuleDefinition([v1], { id: v1.id, name: v1.name, body: v1.body, ports: renamedPorts });
+  state = benchReducer(state, { type: 'commit-module', draft: { id: v1.id, name: v1.name, body: v1.body, ports: renamedPorts } });
+  const ha1 = state.hier.devices.find((d) => d.id === 'ha1') as ModuleInstance;
+  step.assertions.push(assert('定义更新后实例派生为待验证（outdated）', isOutdated(state, ha1),
+    `ha1 钉 v${ha1.moduleVersion}，库最新 v${renamed.version}`));
+  step.assertions.push(assert('迁移确认前仍用旧版本，未静默采用新版', ha1.moduleVersion === 1, `moduleVersion=${ha1.moduleVersion}`));
+  const renamedMigration = migrateInstance(state.hier, state.modules, 'ha1', 2);
+  step.assertions.push(assert('端口改名（同 index）迁移后接线不掉线',
+    renamedMigration.danglingWireIds.length === 0 && renamedMigration.graph.wires.some((w) => w.id === 't1' && w.to.portId === 'p0'),
+    `悬空数=${renamedMigration.danglingWireIds.length}`));
+
+  // 删口 v2：迁移保留悬空冲突、不重接。
+  const deleted = commitModuleDefinition([v1], {
+    id: v1.id, name: v1.name, body: v1.body,
+    ports: v1.ports.filter((p) => p.index !== 1),
+  });
+  const delMigration = migrateInstance(hier, deleted.modules, 'ha1', 2);
+  const t2 = delMigration.graph.wires.find((w) => w.id === 't2');
+  step.assertions.push(assert('删口后外线保留为悬空且不按排列重接',
+    delMigration.danglingWireIds.includes('t2') && t2?.to.portId === 'p1' && !!t2?.hints?.to,
+    `t2 仍指向 ${t2?.to.deviceId}.${t2?.to.portId}，hint=${t2?.hints?.to?.portId ?? '无'}`));
+
+  // 撤销定义提交 → outdated 自动回正。
+  state = benchReducer(state, { type: 'undo' });
+  const ha1AfterUndo = state.hier.devices.find((d) => d.id === 'ha1') as ModuleInstance;
+  step.assertions.push(assert('撤销接口修订后 outdated 回正、旧版仍是当前版', !isOutdated(state, ha1AfterUndo),
+    `库最新版本回退，ha1 v${ha1AfterUndo.moduleVersion}`));
+
+  // 直接递归保存被拒。
+  let recursionRejected = false;
+  try {
+    commitModuleDefinition([], {
+      id: 'self', name: '自引用',
+      body: {
+        devices: [{ id: 'me', kind: 'module', name: 'me', x: 0, y: 0, moduleId: 'self', moduleVersion: 1, switchValues: {} }],
+        wires: [],
+      },
+      ports: [],
+    });
+  } catch {
+    recursionRejected = true;
+  }
+  step.assertions.push(assert('直接递归的模块保存被拒绝', recursionRejected, 'commitModuleDefinition 抛出 ModuleOpError'));
+
+  step.probe = `p1=${state.values['p1']?.display ?? '—'} / p2=${state.values['p2']?.display ?? '—'}`;
+  return step;
 }
 
 function stateFrom(graph: DeviceGraph, name: string): BenchState {
   const full = evaluateFull(graph, {}, '自检初始化：全图重算');
   return {
-    ...initialState(graph, full.values, full.run),
+    ...initialState(graph, [], full.values, full.run),
     projectName: name,
     dirty: false,
   };
@@ -49,7 +190,7 @@ function stateFrom(graph: DeviceGraph, name: string): BenchState {
 
 function nameOf(state: BenchState, ids: string[]): string[] {
   return ids
-    .map((id) => state.graph.devices.find((device) => device.id === id)?.name ?? id)
+    .map((id) => state.flat.graph.devices.find((device) => device.id === id)?.name ?? id)
     .filter((name, index, all) => all.indexOf(name) === index);
 }
 
@@ -87,7 +228,7 @@ function makeStep(
   step.assertions.push({
     label: '本轮重算范围有记录',
     pass: state.run.visited.length > 0 || state.run.mode === 'restore',
-    detail: `visited ${state.run.visited.length} / total ${state.graph.devices.length}`,
+    detail: `visited ${state.run.visited.length} / total ${state.flat.graph.devices.length}`,
   });
   return step;
 }
@@ -167,7 +308,7 @@ export function runVerification(): VerificationReport {
     '断开非门1 → 汇合门的输入',
     '探针应显示 X；解释必须指到悬空端口，而不是把途中态当成完成。',
   );
-  disconnectStep.notes.push(...explainUnknown(state.graph, state.values, 'probe-p'));
+  disconnectStep.notes.push(...explainUnknown(state.flat.graph, state.values, 'probe-p'));
   disconnectStep.assertions.push({
     label: '探针显示未知 X',
     pass: disconnectStep.probe === 'X',
@@ -175,8 +316,8 @@ export function runVerification(): VerificationReport {
   });
   disconnectStep.assertions.push({
     label: '未知解释指到悬空端口',
-    pass: explainUnknown(state.graph, state.values, 'probe-p').some((note) => note.includes('悬空')),
-    detail: explainUnknown(state.graph, state.values, 'probe-p').join('；'),
+    pass: explainUnknown(state.flat.graph, state.values, 'probe-p').some((note) => note.includes('悬空')),
+    detail: explainUnknown(state.flat.graph, state.values, 'probe-p').join('；'),
   });
   disconnectStep.assertions.push({
     label: '汇合门输入仅本侧改变',
@@ -200,7 +341,7 @@ export function runVerification(): VerificationReport {
   });
   undoStep.assertions.push({
     label: '撤销恢复的是原接线',
-    pass: state.graph.wires.some((wire) => wire.id === 'w-5'),
+    pass: state.flat.graph.wires.some((wire) => wire.id === 'w-5'),
     detail: 'w-5 接线已回到图中',
   });
   steps.push(undoStep);
@@ -372,11 +513,13 @@ export function runVerification(): VerificationReport {
     detail: `${repairedRun.run.steps.length} 个器件完成求值`,
   });
 
+  const moduleCheck = runModuleVerification();
+
   const allPassed =
-    [...steps, guards].every((step) => step.assertions.every((entry) => entry.pass))
+    [...steps, guards, moduleCheck].every((step) => step.assertions.every((entry) => entry.pass))
     && sanitizeCheck.assertions.every((entry) => entry.pass);
 
-  return { steps, guards, sanitize: sanitizeCheck, allPassed };
+  return { steps, guards, sanitize: sanitizeCheck, modules: moduleCheck, allPassed };
 }
 
 /** Exposed for tests that need the demo port refs. */

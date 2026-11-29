@@ -1,24 +1,27 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { Bench } from './components/Bench';
 import { benchReducer, initialState } from './state/bench';
-import { demoGraph, documentOf, type ProjectDocument } from './model/document';
+import { demoGraph, documentOf, migrateDocument, type ProjectDocument } from './model/document';
 import { SAMPLES, type SampleId } from './model/samples';
 import type { DeviceKind, PortRef } from './model/types';
 import { evaluateFull } from './engine/evaluate';
-import { validateGraph } from './engine/graph';
-import { sanitizeGraph } from './engine/sanitize';
+import { sanitizeHierarchical } from './engine/sanitize-hier';
+import { flattenCircuit } from './engine/flatten';
+import { commitModuleDefinition, type ModuleDraft } from './engine/moduleOps';
+import { findFreeSpot } from './model/layout';
+import { MODULE_CARD } from './model/modules';
 import { createId } from './model/ids';
 import { loadProject, saveProject, deleteProject, storageAvailable, lastProjectId } from './storage/db';
 
 function bootState() {
   const graph = demoGraph();
-  const full = evaluateFull(graph, {}, '打开内置样例，按拓扑顺序全图重算');
-  const issues = validateGraph(graph);
+  const hier = { devices: graph.devices, wires: graph.wires };
+  const flat = flattenCircuit(hier, []);
+  const full = evaluateFull(flat.graph, {}, '打开内置样例，按拓扑顺序全图重算');
   return {
-    ...initialState(graph, full.values, full.run),
-    warnings: issues.warnings,
+    ...initialState(hier, [], full.values, full.run),
     projectName: '示例：左右双支路',
-    hint: '已打开内置样例。拖动开关体验增量传播范围。',
+    hint: '已打开内置样例。可封装半加器、放置多份实例并双击下钻。',
   };
 }
 
@@ -33,6 +36,26 @@ export default function App() {
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  const loadDocument = useCallback((doc: Partial<ProjectDocument>, fallbackName: string) => {
+    const migrated = migrateDocument(doc);
+    const sanitized = sanitizeHierarchical(migrated);
+    const flat = flattenCircuit(sanitized.hier, sanitized.modules);
+    const full = evaluateFull(flat.graph, {}, '恢复工程后按拓扑顺序全图重算');
+    dispatch({
+      type: 'load',
+      hier: sanitized.hier,
+      modules: sanitized.modules,
+      values: full.values,
+      run: full.run,
+      projectId: migrated.id,
+      projectName: migrated.name || fallbackName,
+      hint: sanitized.summary.length > 0 ? sanitized.summary.join('；') : `已打开「${migrated.name}」。`,
+      repairs: sanitized.repairs,
+      conflicts: sanitized.conflicts,
+    });
+    return sanitized;
+  }, []);
+
   useEffect(() => {
     if (bootAttempted.current) return;
     bootAttempted.current = true;
@@ -46,26 +69,13 @@ export default function App() {
       try {
         const doc = await loadProject(last);
         if (!doc) return;
-        const sanitized = sanitizeGraph(doc);
-        const full = evaluateFull(sanitized.graph, {}, '恢复上次工程后按拓扑顺序重算');
-        dispatch({
-          type: 'load',
-          graph: sanitized.graph,
-          values: full.values,
-          run: full.run,
-          projectId: doc.id,
-          projectName: doc.name,
-          hint: sanitized.summary.length > 0
-            ? `已恢复「${doc.name}」；${sanitized.summary.join('；')}`
-            : `已恢复上次工程「${doc.name}」。`,
-          repairs: sanitized.rejected,
-        });
+        const sanitized = loadDocument(doc, doc.name);
         setBootMessage(sanitized.summary.length > 0 ? sanitized.summary.join('；') : null);
       } catch (error) {
         setBootMessage(`恢复上次工程失败：${error instanceof Error ? error.message : String(error)}`);
       }
     })();
-  }, []);
+  }, [loadDocument]);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -76,9 +86,10 @@ export default function App() {
     async (name: string) => {
       const current = stateRef.current;
       const doc: ProjectDocument = documentOf(
-        current.graph,
+        current.hier,
         name.trim() || '未命名工程',
         current.projectId,
+        current.modules,
       );
       await saveProject(doc);
       dispatch({ type: 'saved', projectName: doc.name });
@@ -95,27 +106,12 @@ export default function App() {
         showToast('工程不存在');
         return;
       }
-      const sanitized = sanitizeGraph(doc);
-      const full = evaluateFull(sanitized.graph, {}, '打开工程后按拓扑顺序重算');
-      dispatch({
-        type: 'load',
-        graph: sanitized.graph,
-        values: full.values,
-        run: full.run,
-        projectId: doc.id,
-        projectName: doc.name,
-        hint: sanitized.summary.length > 0
-          ? `已打开「${doc.name}」；${sanitized.summary.join('；')}`
-          : `已打开「${doc.name}」。`,
-        repairs: sanitized.rejected,
-      });
-      if (sanitized.summary.length > 0) {
-        showToast(sanitized.summary.join('；'));
-      }
+      const sanitized = loadDocument(doc, doc.name);
+      if (sanitized.summary.length > 0) showToast(sanitized.summary.join('；'));
     } catch (error) {
       showToast(`打开工程失败：${error instanceof Error ? error.message : String(error)}`);
     }
-  }, [showToast]);
+  }, [loadDocument, showToast]);
 
   const handleDeleteProject = useCallback(
     async (id: string) => {
@@ -136,10 +132,13 @@ export default function App() {
   const handleLoadSample = useCallback((sampleId: SampleId) => {
     const sample = SAMPLES.find((entry) => entry.id === sampleId);
     if (!sample) return;
-    const full = evaluateFull(sample.graph, {}, '载入样例后全图重算');
+    const hier = { devices: sample.graph.devices, wires: sample.graph.wires };
+    const flat = flattenCircuit(hier, []);
+    const full = evaluateFull(flat.graph, {}, '载入样例后全图重算');
     dispatch({
       type: 'load',
-      graph: sample.graph,
+      hier,
+      modules: [],
       values: full.values,
       run: full.run,
       projectId: createId('project'),
@@ -191,10 +190,45 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [handleSave]);
 
+  const handleDropDevice = useCallback((kindOrModule: string, x: number, y: number) => {
+    if (kindOrModule.startsWith('module:')) {
+      const moduleId = kindOrModule.slice('module:'.length);
+      dispatch({ type: 'add-instance', moduleId, x, y });
+      return;
+    }
+    dispatch({ type: 'add-device', kind: kindOrModule as DeviceKind, x, y });
+  }, []);
+
+  const handleAddInstance = useCallback((moduleId: string) => {
+    const spot = findFreeSpot(MODULE_CARD.width, MODULE_CARD.minHeight, stateRef.current.hier.devices);
+    dispatch({ type: 'add-instance', moduleId, x: spot.x, y: spot.y });
+  }, []);
+
+  const handleEncapsulate = useCallback((selectedIds: string[], name: string, origin: { x: number; y: number }) => {
+    dispatch({ type: 'encapsulate', selectedIds, name, origin });
+    setActiveTrace(null);
+  }, []);
+
+  const handleCommitModule = useCallback((draft: ModuleDraft): string | null => {
+    try {
+      commitModuleDefinition(stateRef.current.modules, draft);
+      dispatch({ type: 'commit-module', draft });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : '模块保存失败';
+    }
+  }, []);
+
+  const handleMigrate = useCallback((instanceId: string, targetVersion: number) => {
+    dispatch({ type: 'migrate-instance', instanceId, targetVersion });
+  }, []);
+
   const port = {
     onSelect: (selection: { deviceId?: string; wireId?: string }) => dispatch({ type: 'select', selection }),
     onMove: (deviceId: string, x: number, y: number) => dispatch({ type: 'move-device', deviceId, x, y }),
     onToggle: (deviceId: string) => dispatch({ type: 'toggle-switch', deviceId }),
+    onToggleInternalSwitch: (instanceId: string, localId: string) =>
+      dispatch({ type: 'toggle-internal-switch', instanceId, localId }),
     onConnect: (from: PortRef, to: PortRef) => {
       dispatch({ type: 'connect', from, to });
       setActiveTrace(null);
@@ -202,7 +236,7 @@ export default function App() {
     onDeleteWire: (wireId: string) => dispatch({ type: 'delete-wire', wireId }),
     onDeleteDevice: (deviceId: string) => dispatch({ type: 'delete-device', deviceId }),
     onRename: (deviceId: string, name: string) => dispatch({ type: 'rename-device', deviceId, name }),
-    onDropDevice: (kind: DeviceKind, x: number, y: number) => dispatch({ type: 'add-device', kind, x, y }),
+    onDropDevice: handleDropDevice,
     onSetMode: (mode: 'incremental' | 'full') => dispatch({ type: 'set-mode', mode }),
     onUndo: () => dispatch({ type: 'undo' }),
     onRedo: () => dispatch({ type: 'redo' }),
@@ -218,6 +252,10 @@ export default function App() {
     onTrace: setActiveTrace,
     onRenameProject: (name: string) => dispatch({ type: 'set-project-name', name }),
     storageReady,
+    onAddInstance: handleAddInstance,
+    onEncapsulate: handleEncapsulate,
+    onCommitModule: handleCommitModule,
+    onMigrate: handleMigrate,
   };
 
   return (

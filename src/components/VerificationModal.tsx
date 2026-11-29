@@ -19,9 +19,9 @@ function Scope({ step }: { step: { visited: string[]; untouched: string[]; mode:
 export function VerificationModal({ onClose }: Props) {
   const report = useMemo(() => runVerification(), []);
   const [expanded, setExpanded] = useState<string | null>(report.steps[0]?.id ?? null);
-  const total = [...report.steps, report.guards].reduce((sum, step) => sum + step.assertions.length, 0)
+  const total = [...report.steps, report.guards, report.modules].reduce((sum, step) => sum + step.assertions.length, 0)
     + report.sanitize.assertions.length;
-  const passed = [...report.steps, report.guards].reduce(
+  const passed = [...report.steps, report.guards, report.modules].reduce(
     (sum, step) => sum + step.assertions.filter((entry) => entry.pass).length,
     0,
   ) + report.sanitize.assertions.filter((entry) => entry.pass).length;
@@ -106,6 +106,31 @@ export function VerificationModal({ onClose }: Props) {
                   </ul>
                 ) : null}
               </>
+            ) : null}
+          </div>
+
+          <div className="verify-group-title">子电路模块库</div>
+          <div className="verify-step">
+            <div className="verify-step-head">
+              <button className="btn small ghost" onClick={() => toggle(report.modules.id)}>
+                {expanded === report.modules.id ? '收起' : '展开'}
+              </button>
+              <h3>{report.modules.title}</h3>
+              <span className="chip">探针 {report.modules.probe}</span>
+            </div>
+            <p className="verify-detail">{report.modules.detail}</p>
+            {expanded === report.modules.id ? (
+              <div className="assertion-list">
+                {report.modules.assertions.map((entry, i) => (
+                  <div key={i} className={`assertion ${entry.pass ? 'pass' : 'fail'}`}>
+                    <IconCheck pass={entry.pass} />
+                    <span className="assertion-text">
+                      <b>{entry.label}</b>
+                      <span className="assertion-detail">{entry.detail}</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
             ) : null}
           </div>
 

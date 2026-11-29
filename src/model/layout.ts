@@ -1,5 +1,3 @@
-import type { Device } from './types';
-
 export type Point = { x: number; y: number };
 
 /** Cubic bezier with horizontal tangents, suitable for a wire. */
@@ -68,7 +66,7 @@ export function clampToCanvas(x: number, y: number, width: number, height: numbe
 export function findFreeSpot(
   width: number,
   height: number,
-  devices: Device[],
+  devices: ReadonlyArray<{ x: number; y: number }>,
 ): Point {
   // Keep a comfortable gutter so freshly added parts do not touch existing
   // cards or their port hit areas.

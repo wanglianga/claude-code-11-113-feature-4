@@ -1,29 +1,103 @@
-import type { Device, DeviceGraph, Wire } from './types';
+import type {
+  BenchDevice,
+  Device,
+  DeviceGraph,
+  HierGraph,
+  HierWire,
+  ModuleDefinition,
+  Wire,
+} from './types';
+import { isPrimitiveDevice } from './types';
 
 export interface ProjectDocument {
-  schema: 1;
+  schema: 1 | 2;
   id: string;
   name: string;
-  devices: Device[];
-  wires: Wire[];
+  /** schema 2 起为层级器件（可含模块实例）；schema 1 仅基础器件。 */
+  devices: BenchDevice[];
+  wires: HierWire[];
+  /** 随工程内嵌的模块定义（含全部历史版本快照）；schema 1 迁移后为空。 */
+  modules: ModuleDefinition[];
   createdAt: number;
   updatedAt: number;
 }
 
-export function documentOf(graph: DeviceGraph, name: string, id: string): ProjectDocument {
+function cloneWires(wires: Wire[]): HierWire[] {
+  return wires.map((wire) => ({
+    ...wire,
+    from: { ...wire.from },
+    to: { ...wire.to },
+  }));
+}
+
+export function documentOf(
+  graph: HierGraph,
+  name: string,
+  id: string,
+  modules: ModuleDefinition[] = [],
+): ProjectDocument {
   const now = Date.now();
   return {
-    schema: 1,
+    schema: 2,
     id,
     name,
-    devices: graph.devices.map((device) => ({ ...device })),
-    wires: graph.wires.map((wire) => ({
-      ...wire,
-      from: { ...wire.from },
-      to: { ...wire.to },
+    devices: graph.devices.map((device) => ({ ...device })) as BenchDevice[],
+    wires: cloneWires(graph.wires),
+    modules: modules.map((module) => ({
+      ...module,
+      body: {
+        devices: module.body.devices.map((device) => ({ ...device })) as BenchDevice[],
+        wires: cloneWires(module.body.wires),
+      },
+      ports: module.ports.map((port) => ({ ...port, bind: { ...port.bind } })),
     })),
     createdAt: now,
     updatedAt: now,
+  };
+}
+
+/**
+ * 把任意持久化文档规范化为 schema 2。
+ * schema 1 文档只可能含基础器件（当时还没有模块），因此 devices 原样保留、
+ * modules 置空；这也保证无模块电路在展平时是恒等映射。
+ */
+export function migrateDocument(raw: Partial<ProjectDocument> | undefined | null): ProjectDocument {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      schema: 2,
+      id: 'project-empty',
+      name: '未命名工程',
+      devices: [],
+      wires: [],
+      modules: [],
+      createdAt: 0,
+      updatedAt: 0,
+    };
+  }
+  const devices: BenchDevice[] = Array.isArray(raw.devices)
+    ? (raw.devices.filter((device) => device && typeof device === 'object') as BenchDevice[])
+    : [];
+  const wires: HierWire[] = Array.isArray(raw.wires) ? cloneWires(raw.wires as Wire[]) : [];
+  const modules: ModuleDefinition[] = Array.isArray(raw.modules)
+    ? (raw.modules as ModuleDefinition[])
+    : [];
+  return {
+    schema: 2,
+    id: typeof raw.id === 'string' && raw.id ? raw.id : 'project-empty',
+    name: typeof raw.name === 'string' && raw.name ? raw.name : '未命名工程',
+    devices,
+    wires,
+    modules,
+    createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : 0,
+    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : 0,
+  };
+}
+
+/** 仅含基础器件时回退为扁平 DeviceGraph（供旧引擎/测试使用）。 */
+export function toFlatGraph(graph: HierGraph): DeviceGraph {
+  return {
+    devices: graph.devices.filter(isPrimitiveDevice) as Device[],
+    wires: graph.wires.map((wire) => ({ id: wire.id, from: { ...wire.from }, to: { ...wire.to } })),
   };
 }
 
@@ -52,7 +126,6 @@ export function demoGraph(): DeviceGraph {
   return { devices, wires };
 }
 
-export function emptyGraph(): DeviceGraph {
+export function emptyGraph(): HierGraph {
   return { devices: [], wires: [] };
 }
-

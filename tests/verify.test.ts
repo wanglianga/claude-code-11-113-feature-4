@@ -37,4 +37,11 @@ describe('自检报告', () => {
     expect(report.sanitize.evaluable).toBe(true);
     expect(report.sanitize.assertions.every((entry) => entry.pass)).toBe(true);
   });
+
+  it('模块库自检全部通过：双实例独立、版本治理与悬空保留', () => {
+    const report = runVerification();
+    expect(report.modules.assertions.length).toBeGreaterThan(0);
+    expect(report.modules.assertions.every((entry) => entry.pass)).toBe(true);
+    expect(report.allPassed).toBe(true);
+  });
 });

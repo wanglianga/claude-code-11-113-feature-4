@@ -1,10 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { DEVICE_DEFINITIONS, findPort, getPorts, portKey } from '../model/devices';
-import type { Device, DeviceKind, PlacedPort, PortRef, Signal } from '../model/types';
+import {
+  MODULE_CARD,
+  getModuleDefinition,
+  moduleCardHeight,
+  moduleInstancePorts,
+} from '../model/modules';
+import type {
+  BenchDevice,
+  Device,
+  ModuleInstance,
+  PlacedPort,
+  PortDirection,
+  PortRef,
+  Signal,
+} from '../model/types';
+import { isModuleInstance } from '../model/types';
 import { CANVAS, clampToCanvas, wireAt, wirePath, wireShape, type Point } from '../model/layout';
 import { signalInk } from '../styles/theme';
 import type { BenchState, Selection } from '../state/bench';
+import { hierPortSignal, instancePortViews, isDanglingWire } from '../state/selectors';
+import { AndBody, NotBody, OrBody, ProbeBody, SwitchBody } from './deviceBodies';
 
 interface Props {
   state: BenchState;
@@ -13,8 +30,9 @@ interface Props {
   onMove: (deviceId: string, x: number, y: number) => void;
   onToggle: (deviceId: string) => void;
   onConnect: (from: PortRef, to: PortRef) => void;
-  onDropDevice: (kind: DeviceKind, x: number, y: number) => void;
+  onDropDevice: (kind: string, x: number, y: number) => void;
   onDeleteWire?: (wireId: string) => void;
+  onDrill?: (instanceId: string) => void;
 }
 
 type DragState = {
@@ -34,19 +52,46 @@ type WiringState = {
   moved: boolean;
 };
 
-function effectiveDevices(state: BenchState, positions: Record<string, Point>): Map<string, Device> {
-  const map = new Map<string, Device>();
-  for (const device of state.graph.devices) {
+function effectiveDevices(state: BenchState, positions: Record<string, Point>): Map<string, BenchDevice> {
+  const map = new Map<string, BenchDevice>();
+  for (const device of state.hier.devices) {
     const override = positions[device.id];
     map.set(device.id, override ? { ...device, x: override.x, y: override.y } : device);
   }
   return map;
 }
 
-function portOf(devices: Map<string, Device>, ref: PortRef): PlacedPort | null {
+function resolvePortDirection(state: BenchState, ref: PortRef): PortDirection | null {
+  const device = state.hier.devices.find((entry) => entry.id === ref.deviceId);
+  if (!device) return null;
+  if (!isModuleInstance(device)) return findPort(device, ref.portId)?.direction ?? null;
+  const def = getModuleDefinition(state.modules, device.moduleId, device.moduleVersion);
+  const port = def?.ports.find((entry) => `p${entry.index}` === ref.portId);
+  return port?.direction ?? null;
+}
+
+/** 层级端口几何：基础器件查静态定义，实例查钉住版本端口布局。 */
+function portOf(state: BenchState, devices: Map<string, BenchDevice>, ref: PortRef): PlacedPort | null {
   const device = devices.get(ref.deviceId);
   if (!device) return null;
-  return findPort(device, ref.portId);
+  if (!isModuleInstance(device)) return findPort(device, ref.portId);
+  const def = getModuleDefinition(state.modules, device.moduleId, device.moduleVersion);
+  if (!def) return null;
+  return moduleInstancePorts(device, def).find((port) => port.id === ref.portId) ?? null;
+}
+
+/** 端口已删除时的兜底锚点：把线收回到实例卡片边缘，保证悬空冲突仍可见。 */
+function fallbackPort(state: BenchState, devices: Map<string, BenchDevice>, ref: PortRef): Point {
+  const device = devices.get(ref.deviceId);
+  if (device && isModuleInstance(device)) {
+    const def = getModuleDefinition(state.modules, device.moduleId, device.moduleVersion);
+    const index = Number(ref.portId.replace(/^p/, '')) || 0;
+    const y = device.y + MODULE_CARD.headerHeight + index * MODULE_CARD.portGap + MODULE_CARD.paddingY / 2;
+    const isInput = def?.ports.find((port) => `p${port.index}` === ref.portId)?.direction === 'in';
+    return { x: isInput ? device.x : device.x + MODULE_CARD.width, y };
+  }
+  if (device) return { x: device.x, y: device.y };
+  return { x: 40, y: 40 };
 }
 
 function usePortHitTest(ref: React.MutableRefObject<SVGSVGElement | null>) {
@@ -78,6 +123,10 @@ function toBenchPoint(svg: SVGSVGElement | null, clientX: number, clientY: numbe
   return { x: local.x, y: local.y };
 }
 
+function signalFill(signal: Signal | null) {
+  return signal === 1 ? '#dcebe6' : signal === 0 ? '#efe3d3' : '#e8e3f0';
+}
+
 export function BenchCanvas(props: Props) {
   const { state, activeTraceDevice } = props;
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -91,26 +140,24 @@ export function BenchCanvas(props: Props) {
   const devices = useMemo(() => effectiveDevices(state, positions), [state, positions]);
   const issuePorts = useMemo(() => {
     const keys = new Set<string>();
-    if (state.error) {
-      for (const ref of state.error.portRefs) keys.add(portKey(ref));
-    }
+    if (state.error) for (const ref of state.error.portRefs) keys.add(portKey(ref));
     return keys;
   }, [state.error]);
 
-  const wireView = useMemo(() => state.graph.wires.map((wire) => {
-    const from = portOf(devices, wire.from);
-    const to = portOf(devices, wire.to);
-    if (!from || !to) return null;
-    const signal = state.values[wire.from.deviceId]?.output ?? 'X';
-    return { wire, from, to, signal };
-  }).filter(Boolean), [state.graph.wires, devices, state.values]);
+  const wireView = useMemo(() => state.hier.wires.map((wire) => {
+    let from = portOf(state, devices, wire.from);
+    let to = portOf(state, devices, wire.to);
+    const dangling = isDanglingWire(state, wire.id) || !from || !to;
+    if (!from) from = fallbackPort(state, devices, wire.from) as PlacedPort;
+    if (!to) to = fallbackPort(state, devices, wire.to) as PlacedPort;
+    const signal = hierPortSignal(state.hier, state.flat.manifest, state.values, wire.from);
+    return { wire, from, to, signal, dangling };
+  }), [state.hier.wires, devices, state, state.values]);
 
   const finishWiring = useCallback(
     (target: PortRef | null, moved = true) => {
       if (!wiring) return;
       if (target && !moved && target.deviceId === wiring.anchor.deviceId && target.portId === wiring.anchor.portId) {
-        // A plain click on a port arms click-to-connect mode; it never
-        // attempts a self-connection.
         setArmed(wiring.anchor);
         setWiring(null);
         setHoverPort(null);
@@ -118,12 +165,11 @@ export function BenchCanvas(props: Props) {
       }
       if (target) {
         const anchorDirection = wiring.anchorDirection;
-        const targetDevice = state.graph.devices.find((device) => device.id === target.deviceId);
-        const targetPort = targetDevice ? findPort(targetDevice, target.portId) : null;
-        if (targetPort) {
-          if (anchorDirection === 'out' && targetPort.direction === 'in') {
+        const targetDirection = resolvePortDirection(state, target);
+        if (targetDirection) {
+          if (anchorDirection === 'out' && targetDirection === 'in') {
             props.onConnect(wiring.anchor, target);
-          } else if (anchorDirection === 'in' && targetPort.direction === 'out') {
+          } else if (anchorDirection === 'in' && targetDirection === 'out') {
             props.onConnect(target, wiring.anchor);
           } else {
             props.onConnect(wiring.anchor, target);
@@ -134,7 +180,7 @@ export function BenchCanvas(props: Props) {
       setArmed(null);
       setHoverPort(null);
     },
-    [wiring, props, state.graph.devices],
+    [wiring, props, state],
   );
 
   useEffect(() => {
@@ -151,22 +197,24 @@ export function BenchCanvas(props: Props) {
       if (!svg) return;
       const start = toBenchPoint(svg, drag.startClient.x, drag.startClient.y);
       const current = toBenchPoint(svg, event.clientX, event.clientY);
-      const device = state.graph.devices.find((entry) => entry.id === drag.deviceId);
+      const device = state.hier.devices.find((entry) => entry.id === drag.deviceId);
       if (!device) return;
-      const def = DEVICE_DEFINITIONS[device.kind];
+      const width = isModuleInstance(device) ? MODULE_CARD.width : DEVICE_DEFINITIONS[device.kind].width;
+      const height = isModuleInstance(device)
+        ? moduleCardHeight(getModuleDefinition(state.modules, device.moduleId, device.moduleVersion) ?? { ports: [] } as never)
+        : DEVICE_DEFINITIONS[device.kind].height;
       const raw = { x: drag.origin.x + (current.x - start.x), y: drag.origin.y + (current.y - start.y) };
-      const clamped = clampToCanvas(raw.x, raw.y, def.width, def.height);
+      const clamped = clampToCanvas(raw.x, raw.y, width, height);
       setPositions((previous) => ({ ...previous, [drag.deviceId]: clamped }));
     };
-    const up = (event: PointerEvent) => {
-      if (event.pointerId !== drag.pointerId) return;
+    const up = () => {
       const final = positions[drag.deviceId];
       setDrag(null);
       if (final && drag.moved) {
         props.onMove(drag.deviceId, final.x, final.y);
       } else if (!drag.moved) {
-        const device = state.graph.devices.find((entry) => entry.id === drag.deviceId);
-        if (device?.kind === 'switch') props.onToggle(device.id);
+        const device = state.hier.devices.find((entry) => entry.id === drag.deviceId);
+        if (device && !isModuleInstance(device) && device.kind === 'switch') props.onToggle(device.id);
         props.onSelect({ deviceId: drag.deviceId });
       }
       setPositions((previous) => {
@@ -182,7 +230,7 @@ export function BenchCanvas(props: Props) {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
     };
-  }, [drag, positions, props, state.graph.devices]);
+  }, [drag, positions, props, state]);
 
   useEffect(() => {
     if (!wiring) return;
@@ -217,10 +265,9 @@ export function BenchCanvas(props: Props) {
     event.preventDefault();
     if (armed) {
       if (portKey(armed) !== portKey(ref)) {
-        const armedDevice = state.graph.devices.find((device) => device.id === armed.deviceId);
-        const armedPort = armedDevice ? findPort(armedDevice, armed.portId) : null;
-        if (armedPort?.direction === 'out' && direction === 'in') props.onConnect(armed, ref);
-        else if (armedPort?.direction === 'in' && direction === 'out') props.onConnect(ref, armed);
+        const armedDirection = resolvePortDirection(state, armed);
+        if (armedDirection === 'out' && direction === 'in') props.onConnect(armed, ref);
+        else if (armedDirection === 'in' && direction === 'out') props.onConnect(ref, armed);
         else props.onConnect(armed, ref);
       }
       setArmed(null);
@@ -239,11 +286,11 @@ export function BenchCanvas(props: Props) {
     });
   };
 
-  const onDevicePointerDown = (device: Device) => (event: ReactPointerEvent) => {
+  const onDevicePointerDown = (device: BenchDevice) => (event: ReactPointerEvent) => {
     if ((event.target as Element).closest('[data-port-id]')) return;
     event.preventDefault();
     const svg = svgRef.current;
-    const point = toBenchPoint(svg, event.clientX, event.clientY);
+    void toBenchPoint(svg, event.clientX, event.clientY);
     props.onSelect({ deviceId: device.id });
     setDrag({
       deviceId: device.id,
@@ -252,7 +299,6 @@ export function BenchCanvas(props: Props) {
       origin: { x: device.x, y: device.y },
       moved: false,
     });
-    void point;
   };
 
   const onCanvasPointerMove = (event: ReactPointerEvent) => {
@@ -271,21 +317,22 @@ export function BenchCanvas(props: Props) {
 
   const onDrop = (event: React.DragEvent) => {
     event.preventDefault();
-    const kind = event.dataTransfer.getData('application/x-logic-kind') as DeviceKind;
-    if (!kind) return;
+    const moduleId = event.dataTransfer.getData('application/x-logic-module');
+    const kind = event.dataTransfer.getData('application/x-logic-kind');
     const svg = svgRef.current;
     const point = toBenchPoint(svg, event.clientX, event.clientY);
-    const def = DEVICE_DEFINITIONS[kind];
+    if (moduleId) {
+      props.onDropDevice(`module:${moduleId}`, point.x, point.y);
+      return;
+    }
+    if (!kind) return;
+    const def = DEVICE_DEFINITIONS[kind as Device['kind']];
     const spot = clampToCanvas(point.x - def.width / 2, point.y - def.height / 2, def.width, def.height);
     props.onDropDevice(kind, spot.x, spot.y);
   };
 
-  const ghost = wiring ? portOf(devices, wiring.anchor) : null;
-  const wiringTargetOk = hoverPort !== null && wiring !== null;
-  const hoverPoint = useMemo(() => {
-    if (!hoverPort) return null;
-    return portOf(devices, hoverPort);
-  }, [hoverPort, devices]);
+  const ghost = wiring ? portOf(state, devices, wiring.anchor) : null;
+  const hoverPoint = useMemo(() => (hoverPort ? portOf(state, devices, hoverPort) : null), [hoverPort, devices, state]);
 
   return (
     <svg
@@ -309,47 +356,44 @@ export function BenchCanvas(props: Props) {
           <feDropShadow dx="0" dy="2" stdDeviation="3" floodColor="#2b2a26" floodOpacity="0.09" />
         </filter>
       </defs>
-      <rect width={CANVAS.maxX} height={CANVAS.maxY} fill="url(#bench-grid)" opacity="0.85" />
-      <rect width={CANVAS.maxX} height={CANVAS.maxY} fill="#fbf8f1" opacity="0.55" />
+      <rect width={CANVAS.maxX} height={CANVAS.maxY} fill="url(#bench-grid)" opacity={0.85} />
+      <rect width={CANVAS.maxX} height={CANVAS.maxY} fill="#fbf8f1" opacity={0.55} />
 
       {wireView.map((entry) => {
         if (!entry) return null;
-        const { wire, from, to, signal } = entry;
+        const { wire, from, to, signal, dangling } = entry;
         const selected = state.selection.wireId === wire.id;
         const shape = wireShape(from, to);
-        const path = shape.d;
         const arrow = wireAt(shape, 0.66);
+        const stroke = dangling ? '#a4442e' : selected ? '#b0713c' : signalInk(signal);
         return (
           <g key={wire.id} data-wire-id={wire.id}>
             <path
-              d={path}
+              d={shape.d}
               fill="none"
-              stroke={selected ? '#b0713c' : signalInk(signal)}
-              strokeWidth={selected ? 3.4 : 2.2}
+              stroke={stroke}
+              strokeWidth={selected || dangling ? 3.2 : 2.2}
               strokeLinecap="round"
-              opacity={selected ? 0.95 : 0.78}
+              strokeDasharray={dangling ? '7 5' : undefined}
+              opacity={dangling ? 0.95 : 0.78}
               style={{ cursor: 'pointer' }}
-              onPointerDown={(event) => {
-                event.stopPropagation();
-                props.onSelect({ wireId: wire.id });
-              }}
+              onPointerDown={(event) => { event.stopPropagation(); props.onSelect({ wireId: wire.id }); }}
             />
-            <path d={path} fill="none" stroke="transparent" strokeWidth={18} style={{ cursor: 'pointer' }}
-              onPointerDown={(event) => {
-                event.stopPropagation();
-                props.onSelect({ wireId: wire.id });
-              }}
+            <path d={shape.d} fill="none" stroke="transparent" strokeWidth={18} style={{ cursor: 'pointer' }}
+              onPointerDown={(event) => { event.stopPropagation(); props.onSelect({ wireId: wire.id }); }}
             />
-            <g transform={`translate(${arrow.point.x} ${arrow.point.y}) rotate(${arrow.angle})`} pointerEvents="none">
-              <path d="M -5 -3.4 L 3.4 0 L -5 3.4 z" fill={selected ? '#b0713c' : signalInk(signal)} opacity={0.92} />
-            </g>
-            <circle cx={from.x} cy={from.y} r={3.2} fill={signalInk(signal)} />
+            {!dangling ? (
+              <g transform={`translate(${arrow.point.x} ${arrow.point.y}) rotate(${arrow.angle})`} pointerEvents="none">
+                <path d="M -5 -3.4 L 3.4 0 L -5 3.4 z" fill={stroke} opacity={0.92} />
+              </g>
+            ) : null}
+            <circle cx={from.x} cy={from.y} r={3.2} fill={stroke} />
           </g>
         );
       })}
 
       {armed ? (() => {
-        const anchor = portOf(devices, armed);
+        const anchor = portOf(state, devices, armed);
         return anchor ? (
           <g pointerEvents="none">
             <circle cx={anchor.x} cy={anchor.y} r={11} fill="none" stroke="#b0713c" strokeWidth={2} strokeDasharray="4 3" />
@@ -363,52 +407,54 @@ export function BenchCanvas(props: Props) {
       {wiring && ghost ? (
         <g pointerEvents="none">
           <path
-            d={wiring.anchorDirection === 'out'
-              ? wirePath(ghost, hoverPoint ?? wiring.pointer)
-              : wirePath(hoverPoint ?? wiring.pointer, ghost)}
+            d={wiring.anchorDirection === 'out' ? wirePath(ghost, hoverPoint ?? wiring.pointer) : wirePath(hoverPoint ?? wiring.pointer, ghost)}
             fill="none"
-            stroke={wiringTargetOk ? '#2f6f67' : '#9c968a'}
+            stroke="#9c968a"
             strokeWidth={2}
             strokeDasharray="5 5"
             strokeLinecap="round"
-            opacity="0.85"
-          />
-          <circle
-            cx={(ghost.x + (hoverPoint ?? wiring.pointer).x) / 2}
-            cy={(ghost.y + (hoverPoint ?? wiring.pointer).y) / 2}
-            r={3}
-            fill={wiringTargetOk ? '#2f6f67' : '#9c968a'}
+            opacity={0.85}
           />
         </g>
       ) : null}
 
-      {Array.from(devices.values()).map((device) => {
-        const selected = state.selection.deviceId === device.id;
-        const traced = activeTraceDevice === device.id;
-        return (
-          <DeviceNode
+      {Array.from(devices.values()).map((device) => (
+        isModuleInstance(device) ? (
+          <ModuleNode
             key={device.id}
-            device={device}
             state={state}
-            selected={selected}
-            traced={traced}
+            instance={device}
+            selected={state.selection.deviceId === device.id}
             issuePorts={issuePorts}
             hoverPort={hoverPort}
             armedPort={armed}
             onPointerDown={onDevicePointerDown(device)}
             onPortPointerDown={onPortPointerDown}
-            onSelectWire={props.onDeleteWire}
+            onDrill={props.onDrill}
           />
-        );
-      })}
+        ) : (
+          <PrimitiveNode
+            key={device.id}
+            state={state}
+            device={device}
+            selected={state.selection.deviceId === device.id}
+            traced={activeTraceDevice === device.id}
+            issuePorts={issuePorts}
+            hoverPort={hoverPort}
+            armedPort={armed}
+            onPointerDown={onDevicePointerDown(device)}
+            onPortPointerDown={onPortPointerDown}
+          />
+        )
+      ))}
 
-      {state.graph.devices.length === 0 ? (
+      {state.hier.devices.length === 0 ? (
         <g pointerEvents="none">
           <text x={CANVAS.maxX / 2} y={CANVAS.maxY / 2 - 20} textAnchor="middle" fill="#a39a8a" fontSize="19" fontFamily="Inter, sans-serif">
-            从左侧拖入开关或门，开始搭线路
+            从左侧拖入开关、门或模块，开始搭线路
           </text>
           <text x={CANVAS.maxX / 2} y={CANVAS.maxY / 2 + 10} textAnchor="middle" fill="#b7ae9d" fontSize="13" fontFamily="Inter, sans-serif">
-            输出端口拖到输入端口即可接线；点击开关可拨动 0 / 1
+            输出端口拖到输入端口即可接线；双击模块实例可下钻查看内部信号
           </text>
         </g>
       ) : null}
@@ -416,35 +462,24 @@ export function BenchCanvas(props: Props) {
   );
 }
 
-interface DeviceNodeProps {
-  device: Device;
+interface NodeCommonProps {
   state: BenchState;
-  selected: boolean;
-  traced: boolean;
   issuePorts: Set<string>;
   hoverPort: PortRef | null;
   armedPort: PortRef | null;
   onPointerDown: (event: ReactPointerEvent) => void;
   onPortPointerDown: (ref: PortRef, direction: 'in' | 'out') => (event: ReactPointerEvent) => void;
-  onSelectWire?: (wireId: string) => void;
 }
 
-function DeviceNode(props: DeviceNodeProps) {
+function PrimitiveNode(props: NodeCommonProps & { device: Device; selected: boolean; traced: boolean }) {
   const { device, state } = props;
   const def = DEVICE_DEFINITIONS[device.kind];
   const ports = getPorts(device);
   const value = state.values[device.id];
   const display = value?.display ?? null;
-  const traced = props.traced;
-
-  const signalFill = (signal: Signal | null) => signal === 1 ? '#dcebe6' : signal === 0 ? '#efe3d3' : '#e8e3f0';
 
   return (
-    <g
-      data-device-id={device.id}
-      onPointerDown={props.onPointerDown}
-      style={{ cursor: 'grab' }}
-    >
+    <g data-device-id={device.id} onPointerDown={props.onPointerDown} style={{ cursor: 'grab' }}>
       <rect
         x={device.x - 7}
         y={device.y - 7}
@@ -452,52 +487,27 @@ function DeviceNode(props: DeviceNodeProps) {
         height={def.height + 14}
         rx={12}
         fill="#fbf7ee"
-        stroke={traced ? '#b0713c' : props.selected ? '#d8b48b' : 'transparent'}
-        strokeWidth={traced ? 2 : 1.4}
-        strokeDasharray={traced ? '6 3' : undefined}
+        stroke={props.traced ? '#b0713c' : props.selected ? '#d8b48b' : 'transparent'}
+        strokeWidth={props.traced ? 2 : 1.4}
+        strokeDasharray={props.traced ? '6 3' : undefined}
         opacity={0.92}
         filter="url(#device-shadow)"
       />
-
-      {device.kind === 'switch' ? (
-        <SwitchBody device={device} />
-      ) : null}
+      {device.kind === 'switch' ? <SwitchBody device={device} /> : null}
       {device.kind === 'and' ? <AndBody device={device} /> : null}
       {device.kind === 'or' ? <OrBody device={device} /> : null}
       {device.kind === 'not' ? <NotBody device={device} /> : null}
       {device.kind === 'probe' ? <ProbeBody device={device} display={display} /> : null}
 
-      <text
-        x={device.x}
-        y={device.y - 12}
-        fill="#8c8475"
-        fontSize="11"
-        fontFamily="'IBM Plex Mono', monospace"
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
+      <text x={device.x} y={device.y - 12} fill="#8c8475" fontSize="11" fontFamily="'IBM Plex Mono', monospace" style={{ pointerEvents: 'none', userSelect: 'none' }}>
         {device.name}
       </text>
 
       {device.kind !== 'probe' && def.outputs.length > 0 ? (
         <g style={{ pointerEvents: 'none' }}>
-          <circle
-            cx={device.x + def.width + 20}
-            cy={device.y + def.height / 2}
-            r={9.5}
-            fill={signalFill(value?.output ?? null)}
-            stroke={signalInk(value?.output ?? null)}
-            strokeWidth={1.4}
-          />
-          <text
-            x={device.x + def.width + 20}
-            y={device.y + def.height / 2 + 4}
-            textAnchor="middle"
-            fontSize="11"
-            fontWeight="700"
-            fill={signalInk(value?.output ?? null)}
-            fontFamily="'IBM Plex Mono', monospace"
-          >
-            {value?.output === null || value?.output === undefined ? '·' : value.output === 'X' ? 'X' : value.output}
+          <circle cx={device.x + def.width + 20} cy={device.y + def.height / 2} r={9.5} fill={signalFill(value?.output ?? null)} stroke={signalInk(value?.output ?? null)} strokeWidth={1.4} />
+          <text x={device.x + def.width + 20} y={device.y + def.height / 2 + 4} textAnchor="middle" fontSize="11" fontWeight="700" fill={signalInk(value?.output ?? null)} fontFamily="'IBM Plex Mono', monospace">
+            {value?.output === null || value?.output === undefined ? '·' : value.output}
           </text>
         </g>
       ) : null}
@@ -513,47 +523,16 @@ function DeviceNode(props: DeviceNodeProps) {
         const isArmed = props.armedPort?.deviceId === device.id && props.armedPort.portId === port.id;
         const floating = port.direction === 'in' && (value?.inputs.find((input) => input.portId === port.id)?.floating ?? false);
         return (
-          <g
-            key={port.id}
-            data-device-id={device.id}
-            data-port-id={port.id}
-            onPointerDown={props.onPortPointerDown({ deviceId: device.id, portId: port.id }, port.direction)}
-            style={{ cursor: 'crosshair' }}
-          >
+          <g key={port.id} data-device-id={device.id} data-port-id={port.id} onPointerDown={props.onPortPointerDown({ deviceId: device.id, portId: port.id }, port.direction)} style={{ cursor: 'crosshair' }}>
             <circle cx={port.x} cy={port.y} r={15} fill="transparent" />
-            <circle
-              cx={port.x}
-              cy={port.y}
-              r={isHover || isArmed ? 8.5 : 6.5}
-              fill={port.direction === 'in' ? signalFill(signal) : '#fbf7ee'}
-              stroke={isIssue ? '#a4442e' : isArmed ? '#b0713c' : signalInk(signal)}
-              strokeWidth={isIssue ? 2.4 : isArmed ? 2.2 : 1.5}
-            />
+            <circle cx={port.x} cy={port.y} r={isHover || isArmed ? 8.5 : 6.5} fill={port.direction === 'in' ? signalFill(signal) : '#fbf7ee'} stroke={isIssue ? '#a4442e' : isArmed ? '#b0713c' : signalInk(signal)} strokeWidth={isIssue ? 2.4 : isArmed ? 2.2 : 1.5} />
             {showLabel ? (
-              <text
-                x={port.x + (port.direction === 'in' ? 12 : -12)}
-                y={port.y + 3.5}
-                textAnchor={port.direction === 'in' ? 'start' : 'end'}
-                fontSize="9.5"
-                fontFamily="'IBM Plex Mono', monospace"
-                fill="#8c8475"
-                style={{ pointerEvents: 'none' }}
-              >
+              <text x={port.x + (port.direction === 'in' ? 12 : -12)} y={port.y + 3.5} textAnchor={port.direction === 'in' ? 'start' : 'end'} fontSize="9.5" fontFamily="'IBM Plex Mono', monospace" fill="#8c8475" style={{ pointerEvents: 'none' }}>
                 {port.id.toUpperCase()}
               </text>
             ) : null}
             {floating ? (
-              <text
-                x={port.x - 12}
-                y={port.y - 12}
-                textAnchor="end"
-                fontSize="10"
-                fontFamily="'IBM Plex Mono', monospace"
-                fill="#8b7fa8"
-                style={{ pointerEvents: 'none' }}
-              >
-                X
-              </text>
+              <text x={port.x - 12} y={port.y - 12} textAnchor="end" fontSize="10" fontFamily="'IBM Plex Mono', monospace" fill="#8b7fa8" style={{ pointerEvents: 'none' }}>X</text>
             ) : null}
           </g>
         );
@@ -562,98 +541,57 @@ function DeviceNode(props: DeviceNodeProps) {
   );
 }
 
-function SwitchBody({ device }: { device: Device }) {
-  const width = DEVICE_DEFINITIONS.switch.width;
-  const height = DEVICE_DEFINITIONS.switch.height;
-  const on = device.value === 1;
+function ModuleNode(props: NodeCommonProps & { instance: ModuleInstance; selected: boolean; onDrill?: (id: string) => void }) {
+  const { instance, state } = props;
+  const def = getModuleDefinition(state.modules, instance.moduleId, instance.moduleVersion);
+  const height = def ? moduleCardHeight(def) : MODULE_CARD.minHeight;
+  const width = MODULE_CARD.width;
+  const portViews = instancePortViews(instance, state.modules, state.flat.manifest, state.values);
+  const unresolved = !def;
+
   return (
-    <g style={{ pointerEvents: 'none' }}>
-      <rect x={device.x} y={device.y} width={width} height={height} rx={15} fill="#efe8da" stroke="#c3b8a3" strokeWidth={1.4} />
-      <rect x={device.x + 11} y={device.y + 25} width={78} height={22} rx={11} fill={on ? '#2f6f67' : '#d8cfbe'} />
-      <circle cx={on ? device.x + 72 : device.x + 28} cy={device.y + 36} r={10} fill="#fbf7ee" stroke={on ? '#2f6f67' : '#a89d88'} strokeWidth={1.5} />
-      <text
-        x={device.x + 52}
-        y={device.y + 41}
-        textAnchor="middle"
-        fontSize="13"
-        fontWeight="700"
-        fontFamily="'IBM Plex Mono', monospace"
-        fill={on ? '#f6f2e8' : '#8c8475'}
-      >
-        {on ? '1' : '0'}
+    <g data-device-id={instance.id} onPointerDown={props.onPointerDown} onDoubleClick={() => props.onDrill?.(instance.id)} style={{ cursor: 'grab' }}>
+      <rect
+        x={instance.x - 7}
+        y={instance.y - 7}
+        width={width + 14}
+        height={height + 14}
+        rx={12}
+        fill={unresolved ? '#f6e7e2' : '#f4efe6'}
+        stroke={props.selected ? '#b0713c' : unresolved ? '#a4442e' : '#8c7f6b'}
+        strokeWidth={props.selected ? 2 : 1.4}
+        strokeDasharray={unresolved ? '6 4' : undefined}
+        filter="url(#device-shadow)"
+      />
+      <rect x={instance.x} y={instance.y} width={width} height={26} rx={8} fill={unresolved ? '#e7c9bf' : '#e3d8c4'} />
+      <text x={instance.x + 10} y={instance.y + 17} fontSize="12" fontWeight="700" fill="#5c5446" fontFamily="Inter, sans-serif">
+        {def?.name ?? '缺失模块'}
       </text>
-      <text x={device.x + 101} y={device.y + 31} fontSize="10" fill="#9a9384" fontFamily="Inter, sans-serif">拨动</text>
-      <text x={device.x + 101} y={device.y + 45} fontSize="10" fill="#9a9384" fontFamily="Inter, sans-serif">输入</text>
-    </g>
-  );
-}
-
-function AndBody({ device }: { device: Device }) {
-  const w = DEVICE_DEFINITIONS.and.width;
-  const h = DEVICE_DEFINITIONS.and.height;
-  const x = device.x;
-  const y = device.y;
-  const d = `M ${x} ${y} H ${x + 44} C ${x + 90} ${y + 6}, ${x + w} ${y + 26}, ${x + w} ${y + h / 2} C ${x + w} ${y + h - 26}, ${x + 90} ${y + h - 6}, ${x + 44} ${y + h} H ${x} Z`;
-  return (
-    <g style={{ pointerEvents: 'none' }}>
-      <path d={d} fill="#dcebe6" stroke="#5d857d" strokeWidth={1.6} />
-      <text x={x + 44} y={y + h / 2 + 6} textAnchor="middle" fontSize="19" fontWeight="700" fill="#2f6f67" fontFamily="'IBM Plex Mono', monospace">&amp;</text>
-    </g>
-  );
-}
-
-function OrBody({ device }: { device: Device }) {
-  const w = DEVICE_DEFINITIONS.or.width;
-  const h = DEVICE_DEFINITIONS.or.height;
-  const x = device.x;
-  const y = device.y;
-  const d = `M ${x} ${y} C ${x + 40} ${y + 2}, ${x + 76} ${y + 22}, ${x + w} ${y + h / 2} C ${x + 76} ${y + h - 22}, ${x + 40} ${y + h - 2}, ${x} ${y + h} C ${x + 16} ${y + h - 18}, ${x + 16} ${y + 18}, ${x} ${y} Z`;
-  return (
-    <g style={{ pointerEvents: 'none' }}>
-      <path d={d} fill="#e2ecf0" stroke="#6e8c9c" strokeWidth={1.6} />
-      <text x={x + 48} y={y + h / 2 + 6} textAnchor="middle" fontSize="16" fontWeight="700" fill="#3f6478" fontFamily="'IBM Plex Mono', monospace">≥1</text>
-    </g>
-  );
-}
-
-function NotBody({ device }: { device: Device }) {
-  const w = DEVICE_DEFINITIONS.not.width;
-  const h = DEVICE_DEFINITIONS.not.height;
-  const x = device.x;
-  const y = device.y;
-  const d = `M ${x + 6} ${y + 8} L ${x + w - 24} ${y + h / 2} L ${x + 6} ${y + h - 8} Z`;
-  return (
-    <g style={{ pointerEvents: 'none' }}>
-      <path d={d} fill="#efe4e8" stroke="#9b7885" strokeWidth={1.6} />
-      <circle cx={x + w - 17} cy={y + h / 2} r={7} fill="#fbf7ee" stroke="#9b7885" strokeWidth={1.6} />
-      <text x={x + 40} y={y + h / 2 + 5} textAnchor="middle" fontSize="13" fontWeight="700" fill="#86566b" fontFamily="'IBM Plex Mono', monospace">¬</text>
-    </g>
-  );
-}
-
-function ProbeBody({ device, display }: { device: Device; display: Signal | null }) {
-  const w = DEVICE_DEFINITIONS.probe.width;
-  const h = DEVICE_DEFINITIONS.probe.height;
-  const usingText = display === null || display === undefined ? '—' : display === 'X' ? 'X' : String(display);
-  const ink = signalInk(display);
-  const bg = display === 1 ? '#dcebe6' : display === 0 ? '#efe3d3' : '#e8e3f0';
-  return (
-    <g style={{ pointerEvents: 'none' }}>
-      <rect x={device.x} y={device.y} width={w} height={h} rx={10} fill="#f7f2e8" stroke="#c3b8a3" strokeWidth={1.4} />
-      <rect x={device.x + 11} y={device.y + 20} width={w - 22} height={46} rx={8} fill={bg} />
-      <text
-        x={device.x + w / 2}
-        y={device.y + 53}
-        textAnchor="middle"
-        fontSize="30"
-        fontWeight="700"
-        fontFamily="'IBM Plex Mono', monospace"
-        fill={ink}
-      >
-        {usingText}
+      <text x={instance.x + width - 10} y={instance.y + 17} textAnchor="end" fontSize="10" fill="#8c8475" fontFamily="'IBM Plex Mono', monospace">
+        v{instance.moduleVersion}
       </text>
-      <text x={device.x + w / 2} y={device.y + 84} textAnchor="middle" fontSize="10" fill="#9a9384" fontFamily="Inter, sans-serif">
-        稳定值
+      <text x={instance.x} y={instance.y - 12} fill="#8c8475" fontSize="11" fontFamily="'IBM Plex Mono', monospace" style={{ pointerEvents: 'none', userSelect: 'none' }}>
+        {instance.name}
+      </text>
+
+      {portViews.map((port) => {
+        const ref = { deviceId: instance.id, portId: port.id };
+        const key = portKey(ref);
+        const isIssue = props.issuePorts.has(key);
+        const isHover = props.hoverPort?.deviceId === instance.id && props.hoverPort.portId === port.id;
+        const isArmed = props.armedPort?.deviceId === instance.id && props.armedPort.portId === port.id;
+        return (
+          <g key={port.id} data-device-id={instance.id} data-port-id={port.id} onPointerDown={props.onPortPointerDown(ref, port.direction)} style={{ cursor: 'crosshair' }}>
+            <circle cx={port.x} cy={port.y} r={15} fill="transparent" />
+            <circle cx={port.x} cy={port.y} r={isHover || isArmed ? 8.5 : 6.5} fill={port.direction === 'in' ? signalFill(port.signal) : '#fbf7ee'} stroke={isIssue ? '#a4442e' : signalInk(port.signal)} strokeWidth={isIssue ? 2.4 : 1.5} />
+            <text x={port.x + (port.direction === 'in' ? 10 : -10)} y={port.y + 3.5} textAnchor={port.direction === 'in' ? 'start' : 'end'} fontSize="9.5" fontFamily="'IBM Plex Mono', monospace" fill="#8c8475" style={{ pointerEvents: 'none' }}>
+              {port.label}
+            </text>
+          </g>
+        );
+      })}
+      <text x={instance.x + width / 2} y={instance.y + height - 6} textAnchor="middle" fontSize="9.5" fill="#9a9384" fontFamily="Inter, sans-serif" style={{ pointerEvents: 'none' }}>
+        双击下钻
       </text>
     </g>
   );

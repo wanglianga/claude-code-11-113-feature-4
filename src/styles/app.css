@@ -404,3 +404,33 @@ button, input, select { font: inherit; color: inherit; }
 }
 .toast .btn { color: #f6f2e8; border-color: rgba(246,242,232,0.3); }
 .toast .btn:hover { background: rgba(246,242,232,0.1); }
+
+/* ---- 子电路模块：模块库 / 编辑器 / 下钻 ---- */
+.module-lib-actions { margin-bottom: 8px; }
+.module-lib-actions .btn { width: 100%; }
+
+.port-edit-list { display: flex; flex-direction: column; gap: 6px; }
+.port-edit-row {
+  display: flex; align-items: center; gap: 8px;
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px;
+  background: var(--panel-strong);
+}
+.port-edit-row input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; background: var(--panel-strong); }
+
+.drill-sheet { width: min(1040px, 96vw); max-height: 88vh; }
+.drill-crumb { display: flex; align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.crumb-sep { color: var(--faint-ink); font-family: var(--mono); }
+.drill-canvas-wrap {
+  border: 1px solid var(--line); border-radius: 10px; background:
+    radial-gradient(circle at 1px 1px, var(--grid) 1px, transparent 0);
+  background-size: 20px 20px; background-color: #fbf8f1;
+  min-height: 420px; overflow: hidden;
+}
+.drill-svg { width: 100%; height: 100%; min-height: 420px; display: block; }
+
+.btn.small.primary { background: var(--one); border-color: var(--one); color: #f6f2e8; }
+.warn-card b { font-weight: 650; }
+
+.module-lib-row { display: flex; align-items: stretch; gap: 6px; }
+.module-lib-row .sample-button { flex: 1; min-width: 0; text-align: left; }
+.module-lib-row .btn { flex: none; align-self: center; }

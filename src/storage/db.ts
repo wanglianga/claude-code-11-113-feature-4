@@ -1,4 +1,5 @@
 import type { ProjectDocument } from '../model/document';
+import { isModuleInstance } from '../model/types';
 
 const DB_NAME = 'logic-bench';
 const DB_VERSION = 1;
@@ -11,6 +12,8 @@ export interface ProjectSummary {
   updatedAt: number;
   deviceCount: number;
   wireCount: number;
+  moduleCount: number;
+  instanceCount: number;
 }
 
 function hasIndexedDb(): boolean {
@@ -64,6 +67,8 @@ export async function listProjects(): Promise<ProjectSummary[]> {
       updatedAt: doc.updatedAt,
       deviceCount: doc.devices.length,
       wireCount: doc.wires.length,
+      moduleCount: new Set((doc.modules ?? []).map((module) => module.id)).size,
+      instanceCount: doc.devices.filter((device) => isModuleInstance(device)).length,
     }))
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }

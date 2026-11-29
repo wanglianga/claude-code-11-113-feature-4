@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { DEVICE_DEFINITIONS } from '../model/devices';
-import type { Device, Signal } from '../model/types';
+import { getModuleDefinition, latestModuleVersion } from '../model/modules';
+import type { Device, ModuleInstance, Signal } from '../model/types';
+import { isModuleInstance } from '../model/types';
 import { buildBasis, explainUnknown, signalLabel, type BasisNode, type ValueMap } from '../engine/evaluate';
+import type { DeviceGraph } from '../model/types';
+import { analyzeInstanceImpact } from '../engine/moduleOps';
 import type { BenchState, Selection } from '../state/bench';
+import { isOutdated } from '../state/bench';
+import { hierPortSignal } from '../state/selectors';
 import { KIND_COLORS } from '../styles/theme';
 import { DeviceGlyph, IconUndo, IconRedo } from './icons';
 
@@ -16,6 +22,8 @@ interface Props {
   onRename: (deviceId: string, name: string) => void;
   onTrace: (deviceId: string | null) => void;
   onShowVerification: () => void;
+  onDrill: (instanceId: string) => void;
+  onMigrate: (instanceId: string, targetVersion: number) => void;
 }
 
 function SignalText({ signal }: { signal: Signal | null | undefined }) {
@@ -111,10 +119,9 @@ function RunPanel({
           <div className="panel-title"><span>本轮未拜访</span><span className="count">独立支路</span></div>
           <div className="visited-chips">
             {state.run.untouched.map((id) => {
-              const device = state.graph.devices.find((entry) => entry.id === id);
               return (
                 <span key={id} className="chip">
-                  {device?.name ?? id} {
+                  {state.flat.manifest.namePath(id)} {
                     (() => {
                       const display = state.values[id]?.display;
                       if (display === null || display === undefined) return '';
@@ -131,7 +138,7 @@ function RunPanel({
   );
 }
 
-function BasisView({ graph, values, deviceId }: { graph: BenchState['graph']; values: ValueMap; deviceId: string }) {
+function BasisView({ graph, values, deviceId }: { graph: DeviceGraph; values: ValueMap; deviceId: string }) {
   const basis = useMemo(() => buildBasis(graph, values, deviceId), [graph, values, deviceId]);
   if (!basis) return null;
   const renderNode = (node: BasisNode, depth: number) => (
@@ -201,9 +208,9 @@ function DeviceDetail({
 }) {
   const value = state.values[device.id];
   const def = devicePorts(device);
-  const notes = device.kind === 'probe' ? explainUnknown(state.graph, state.values, device.id) : [];
-  const incoming = state.graph.wires.filter((wire) => wire.to.deviceId === device.id);
-  const outgoing = state.graph.wires.filter((wire) => wire.from.deviceId === device.id);
+  const notes = device.kind === 'probe' ? explainUnknown(state.flat.graph, state.values, device.id) : [];
+  const incoming = state.hier.wires.filter((wire) => wire.to.deviceId === device.id);
+  const outgoing = state.hier.wires.filter((wire) => wire.from.deviceId === device.id);
   const traced = activeTraceDevice === device.id;
 
   return (
@@ -258,7 +265,7 @@ function DeviceDetail({
               <span className="input-source">
                 {input.floating
                   ? '悬空（X）'
-                  : `${state.graph.devices.find((entry) => entry.id === input.source?.deviceId)?.name ?? '?'}.${input.source?.portId}`}
+                  : `${state.hier.devices.find((entry) => entry.id === input.source?.deviceId)?.name ?? '?'}.${input.source?.portId}`}
               </span>
               <SignalText signal={input.signal} />
             </div>
@@ -273,13 +280,13 @@ function DeviceDetail({
             <ul className="note-list">
               {notes.map((note, index) => <li key={index}>{note}</li>)}
             </ul>
-            <BasisView graph={state.graph} values={state.values} deviceId={device.id} />
+            <BasisView graph={state.flat.graph} values={state.values} deviceId={device.id} />
           </>
         </div>
       ) : (
         <div style={{ marginTop: 8 }}>
           <div className="panel-title"><span>值依据</span><span className="count">向上展开</span></div>
-          <BasisView graph={state.graph} values={state.values} deviceId={device.id} />
+          <BasisView graph={state.flat.graph} values={state.values} deviceId={device.id} />
         </div>
       )}
 
@@ -299,11 +306,11 @@ function DeviceDetail({
 }
 
 function WireDetail({ state, wireId, onDelete }: { state: BenchState; wireId: string; onDelete: (id: string) => void }) {
-  const wire = state.graph.wires.find((entry) => entry.id === wireId);
+  const wire = state.hier.wires.find((entry) => entry.id === wireId);
   if (!wire) return null;
-  const fromDevice = state.graph.devices.find((device) => device.id === wire.from.deviceId);
-  const toDevice = state.graph.devices.find((device) => device.id === wire.to.deviceId);
-  const signal = state.values[wire.from.deviceId]?.output ?? 'X';
+  const fromDevice = state.hier.devices.find((device) => device.id === wire.from.deviceId);
+  const toDevice = state.hier.devices.find((device) => device.id === wire.to.deviceId);
+  const signal = hierPortSignal(state.hier, state.flat.manifest, state.values, wire.from);
   return (
     <section className="panel-section">
       <h3 className="panel-title"><span>接线</span><span className="count">{wire.id.slice(-8)}</span></h3>
@@ -329,6 +336,101 @@ function WireDetail({ state, wireId, onDelete }: { state: BenchState; wireId: st
   );
 }
 
+function ModuleInstanceDetail({
+  state,
+  instance,
+  onRename,
+  onDelete,
+  onDrill,
+  onMigrate,
+}: {
+  state: BenchState;
+  instance: ModuleInstance;
+  onRename: (id: string, name: string) => void;
+  onDelete: (id: string) => void;
+  onDrill: (id: string) => void;
+  onMigrate: (id: string, targetVersion: number) => void;
+}) {
+  const def = getModuleDefinition(state.modules, instance.moduleId, instance.moduleVersion);
+  const latest = latestModuleVersion(state.modules, instance.moduleId);
+  const outdated = isOutdated(state, instance);
+  const impact = useMemo(
+    () => analyzeInstanceImpact(state.hier, state.modules, instance.id),
+    [state.hier, state.modules, instance.id],
+  );
+  const instanceConflicts = state.conflicts.filter(
+    (conflict) => conflict.deviceIds.includes(instance.id) || conflict.portRefs.some((ref) => ref.deviceId === instance.id),
+  );
+
+  return (
+    <section className="panel-section">
+      <div className="device-head">
+        <span className="swatch" style={{ background: '#efe9dd' }}>
+          <span style={{ fontSize: 18 }}>▦</span>
+        </span>
+        <span>
+          <span className="dev-name">{instance.name}</span>
+          <span className="dev-kind">{def?.name ?? '缺失模块'} · 模块实例 · v{instance.moduleVersion}</span>
+        </span>
+      </div>
+
+      <RenameRow device={instance as unknown as Device} onRename={onRename} />
+
+      {outdated && latest !== null ? (
+        <div className="warn-card" style={{ borderColor: '#d9b6a9', background: '#fdf1ec', color: '#7d2f1c' }}>
+          <b>待验证更新：</b>库内已有 v{latest}，本实例仍钉在 v{instance.moduleVersion}。
+          求值继续使用旧版，未混用新版本。迁移前可下钻查看旧版内部。
+        </div>
+      ) : null}
+
+      <div className="kv-grid">
+        <span className="kv-key">模块</span>
+        <span className="kv-val">{def?.name ?? instance.moduleId}</span>
+        <span className="kv-key">钉住版本</span>
+        <span className="kv-val">v{instance.moduleVersion}{outdated ? `（最新 v${latest}）` : ''}</span>
+        <span className="kv-key">对外端口</span>
+        <span className="kv-val">{def?.ports.length ?? 0} 个（按稳定编号连接）</span>
+      </div>
+
+      {impact && impact.portImpacts.length > 0 ? (
+        <div>
+          <div className="panel-title"><span>迁移影响</span><span className="count">v{impact.fromVersion}→v{impact.toVersion}</span></div>
+          <ul className="note-list">
+            {impact.portImpacts.map((portImpact) => (
+              <li key={portImpact.index}>
+                端口 p{portImpact.index}（{portImpact.label}）：
+                {portImpact.change === 'removed' ? '已删除' : portImpact.change === 'direction-flipped' ? '方向已改变' : '已改名'}
+                {portImpact.change === 'renamed' ? '（同编号，迁移后不掉线）' : '（相关外线将保留为悬空冲突，不自动改接）'}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {instanceConflicts.length > 0 ? (
+        <div className="warn-card" style={{ borderColor: '#d9b6a9', background: '#fdf1ec', color: '#7d2f1c' }}>
+          该实例有 {instanceConflicts.length} 条悬空/冲突接线，已保留待你处理。
+        </div>
+      ) : null}
+
+      <div className="trace-controls">
+        <button className="btn small" onClick={() => onDrill(instance.id)} disabled={!def}>
+          下钻查看内部信号
+        </button>
+        {outdated && latest !== null ? (
+          <button className="btn small primary" onClick={() => onMigrate(instance.id, latest)}>
+            迁移到 v{latest}
+          </button>
+        ) : null}
+        <button className="btn small danger" onClick={() => onDelete(instance.id)}>删除实例</button>
+      </div>
+      <p className="palette-hint" style={{ marginTop: 6 }}>
+        实例共享模块定义，但内部开关与探针状态各自独立；删除实例会一并清除它的外线。
+      </p>
+    </section>
+  );
+}
+
 function ErrorPanel({
   state,
   onSelect,
@@ -341,6 +443,34 @@ function ErrorPanel({
   const { error, warnings } = state;
   return (
     <>
+      {state.conflicts.length > 0 ? (
+        <section className="panel-section">
+          <h3 className="panel-title"><span>待裁决的模块冲突</span><span className="count">{state.conflicts.length}</span></h3>
+          <div className="warn-card" style={{ borderColor: '#d9b6a9', background: '#fdf1ec', color: '#7d2f1c' }}>
+            <b>这些接线被保留（红色虚线），没有删除或自动改接；相关输入按 X 求值：</b>
+            <ul>
+              {state.conflicts.map((conflict, index) => (
+                <li key={index}>
+                  {conflict.message}
+                  {conflict.portRefs.length > 0 ? (
+                    <span className="error-ports" style={{ display: 'flex', marginTop: 3 }}>
+                      {conflict.portRefs.map((ref, i) => (
+                        <button
+                          key={`${ref.deviceId}:${ref.portId}:${i}`}
+                          className="error-port"
+                          onClick={() => onSelect({ deviceId: ref.deviceId })}
+                        >
+                          {ref.deviceId}.{ref.portId}
+                        </button>
+                      ))}
+                    </span>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </section>
+      ) : null}
       {error ? (
         <section className="panel-section">
           <h3 className="panel-title"><span>最近一次错误</span><span className="count">已拒绝</span></h3>
@@ -380,7 +510,7 @@ function ErrorPanel({
                   {entry.portRefs.length > 0 ? (
                     <span className="error-ports" style={{ display: 'flex', marginTop: 3 }}>
                       {entry.portRefs.map((ref, i) => {
-                        const device = state.graph.devices.find((candidate) => candidate.id === ref.deviceId);
+                        const device = state.hier.devices.find((candidate) => candidate.id === ref.deviceId);
                         return (
                           <button
                             key={`${ref.deviceId}:${ref.portId}:${i}`}
@@ -408,7 +538,7 @@ function ErrorPanel({
             <ul>
               {warnings.map((warning, index) => {
                 const ref = warning.portRefs[0];
-                const device = ref ? state.graph.devices.find((entry) => entry.id === ref.deviceId) : undefined;
+                const device = ref ? state.hier.devices.find((entry) => entry.id === ref.deviceId) : undefined;
                 return (
                   <li key={index}>
                     <button
@@ -433,16 +563,25 @@ function ErrorPanel({
 export function Inspector(props: Props) {
   const { state, onSelect } = props;
   const selectedDevice = state.selection.deviceId
-    ? state.graph.devices.find((device) => device.id === state.selection.deviceId) ?? null
+    ? state.hier.devices.find((device) => device.id === state.selection.deviceId) ?? null
     : null;
   const selectedWireId = state.selection.wireId ?? null;
 
   return (
     <aside className="card inspector" aria-label="检视面板">
-      {selectedDevice ? (
+      {selectedDevice && isModuleInstance(selectedDevice) ? (
+        <ModuleInstanceDetail
+          state={state}
+          instance={selectedDevice}
+          onRename={props.onRename}
+          onDelete={props.onDeleteDevice}
+          onDrill={props.onDrill}
+          onMigrate={props.onMigrate}
+        />
+      ) : selectedDevice ? (
         <DeviceDetail
           state={state}
-          device={selectedDevice}
+          device={selectedDevice as Device}
           onToggle={props.onToggle}
           onDelete={props.onDeleteDevice}
           onRename={props.onRename}
